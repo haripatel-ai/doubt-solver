@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import uuid
 from pathlib import Path
@@ -135,9 +136,21 @@ html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
 )
 
 
+def get_setting(name):
+    """Read a setting from Streamlit secrets (online) or environment variables (your PC)."""
+    try:
+        return st.secrets[name]
+    except Exception:
+        return os.environ.get(name)
+
+
+# On a public website, set PUBLIC_MODE = "1" in Secrets so visitors never see each other's chats.
+PUBLIC_MODE = str(get_setting("PUBLIC_MODE") or "").lower() in ("1", "true", "yes")
+
+
 @st.cache_resource
 def get_client():
-    return genai.Client()  # reads GEMINI_API_KEY from the environment
+    return genai.Client(api_key=get_setting("GEMINI_API_KEY"))
 
 
 client = get_client()
@@ -145,6 +158,8 @@ client = get_client()
 
 # ---------- Saving and loading chats ----------
 def load_chats():
+    if PUBLIC_MODE:
+        return {}
     if HISTORY_FILE.exists():
         try:
             return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
@@ -154,6 +169,8 @@ def load_chats():
 
 
 def save_chats():
+    if PUBLIC_MODE:
+        return  # chats stay only in this visitor's browser session
     HISTORY_FILE.write_text(
         json.dumps(st.session_state.chats, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -258,45 +275,50 @@ with st.sidebar:
         st.caption("Remove the photo with the X after it has been answered.")
 
     with st.expander("📚 My notes / syllabus"):
-        files = st.file_uploader(
-            "Upload PDF or text notes",
-            type=["pdf", "txt", "md"],
-            accept_multiple_files=True,
-            key=f"notes_up_{st.session_state.up_key}",
-        )
-        if files and st.button("Add to my notes", use_container_width=True):
-            added = 0
-            for f in files:
-                try:
-                    text = extract_text(f).strip()
-                    if text:
-                        (NOTES_DIR / f"{Path(f.name).stem}.txt").write_text(
-                            text, encoding="utf-8"
-                        )
-                        added += 1
-                    else:
-                        st.warning(f"No readable text in {f.name} (scanned PDF?).")
-                except Exception as e:
-                    st.error(f"Could not read {f.name}: {e}")
-            if added:
-                st.session_state.flash = f"✅ Added {added} note file(s)"
-            st.session_state.up_key += 1
-            st.rerun()
-
-        notes = list_notes()
-        st.multiselect("Use these notes for answers", notes, key="active_notes")
-        if notes:
-            to_delete = st.selectbox("Delete a note", ["—"] + notes)
-            if to_delete != "—" and st.button("Delete selected note"):
-                (NOTES_DIR / f"{to_delete}.txt").unlink(missing_ok=True)
-                st.session_state.flash = "🗑️ Note deleted"
-                st.rerun()
+        if PUBLIC_MODE:
+            st.caption("Notes are turned off in the public version.")
         else:
-            st.caption("No notes yet. Upload a PDF or text file above.")
+            files = st.file_uploader(
+                "Upload PDF or text notes",
+                type=["pdf", "txt", "md"],
+                accept_multiple_files=True,
+                key=f"notes_up_{st.session_state.up_key}",
+            )
+            if files and st.button("Add to my notes", use_container_width=True):
+                added = 0
+                for f in files:
+                    try:
+                        text = extract_text(f).strip()
+                        if text:
+                            (NOTES_DIR / f"{Path(f.name).stem}.txt").write_text(
+                                text, encoding="utf-8"
+                            )
+                            added += 1
+                        else:
+                            st.warning(f"No readable text in {f.name} (scanned PDF?).")
+                    except Exception as e:
+                        st.error(f"Could not read {f.name}: {e}")
+                if added:
+                    st.session_state.flash = f"✅ Added {added} note file(s)"
+                st.session_state.up_key += 1
+                st.rerun()
+
+            notes = list_notes()
+            st.multiselect("Use these notes for answers", notes, key="active_notes")
+            if notes:
+                to_delete = st.selectbox("Delete a note", ["—"] + notes)
+                if to_delete != "—" and st.button("Delete selected note"):
+                    (NOTES_DIR / f"{to_delete}.txt").unlink(missing_ok=True)
+                    st.session_state.flash = "🗑️ Note deleted"
+                    st.rerun()
+            else:
+                st.caption("No notes yet. Upload a PDF or text file above.")
     selected_notes = [n for n in st.session_state.get("active_notes", []) if n in list_notes()]
 
     st.divider()
     st.markdown("#### 🕘 History")
+    if PUBLIC_MODE:
+        st.caption("Chats are kept only while this page stays open.")
     query = st.text_input("Search", placeholder="🔍 Search chats", label_visibility="collapsed")
     if not st.session_state.chats:
         st.caption("No chats yet.")
