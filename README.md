@@ -1,5 +1,4 @@
-# doubt-solver
-AI-powered doubt solver with subject modes (Maths, Physics, Coding), photo upload for problems, and a clean Streamlit chat interface.
+
 # Doubt Solver
 
 An AI chatbot that helps students solve doubts step by step.
