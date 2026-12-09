@@ -1,5 +1,8 @@
+import hashlib
+import hmac
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -7,12 +10,14 @@ from pathlib import Path
 import streamlit as st
 from google import genai
 from google.genai import types
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
 
 MODEL = "gemini-3.5-flash-lite"  # change if Google renames/retires it
-HISTORY_FILE = Path("chat_history.json")
-NOTES_DIR = Path("notes")
-NOTES_DIR.mkdir(exist_ok=True)
 MAX_NOTES_CHARS = 300_000  # safety limit on how much note text is sent
+HASH_ROUNDS = 600_000  # slows down password guessing
+MAX_FAILED_LOGINS = 5
+LOCK_SECONDS = 300
 
 AVATARS = {"user": "🧑‍🎓", "assistant": "🎓"}
 
@@ -115,13 +120,18 @@ html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
   border-radius: 18px; padding: 14px 18px; margin-bottom: 12px;
   animation: fadeUp .45s ease both;
 }
+[data-testid="stForm"] {
+  background: rgba(255,255,255,.04);
+  border: 1px solid rgba(255,255,255,.09);
+  border-radius: 18px;
+}
 @keyframes fadeUp { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 
-.stButton > button {
+.stButton > button, [data-testid="stFormSubmitButton"] > button {
   border-radius: 14px; border: 1px solid rgba(255,255,255,.12);
   transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
 }
-.stButton > button:hover {
+.stButton > button:hover, [data-testid="stFormSubmitButton"] > button:hover {
   transform: translateY(-3px);
   box-shadow: 0 10px 26px rgba(124,92,255,.35);
   border-color: #7c5cff;
@@ -144,8 +154,7 @@ def get_setting(name):
         return os.environ.get(name)
 
 
-# On a public website, set PUBLIC_MODE = "1" in Secrets so visitors never see each other's chats.
-PUBLIC_MODE = str(get_setting("PUBLIC_MODE") or "").lower() in ("1", "true", "yes")
+ON_CLOUD = os.getcwd().startswith("/mount/src")  # running on Streamlit Community Cloud
 
 
 @st.cache_resource
@@ -155,30 +164,167 @@ def get_client():
 
 client = get_client()
 
+# ---------- Database ----------
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS users (
+        username TEXT PRIMARY KEY,
+        pw_hash TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        created DOUBLE PRECISION NOT NULL,
+        failed INTEGER NOT NULL DEFAULT 0,
+        locked_until DOUBLE PRECISION NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS chats (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        title TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        created DOUBLE PRECISION NOT NULL,
+        messages TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_chats_user ON chats (username)",
+    """CREATE TABLE IF NOT EXISTS notes (
+        username TEXT NOT NULL,
+        name TEXT NOT NULL,
+        content TEXT NOT NULL,
+        PRIMARY KEY (username, name)
+    )""",
+]
 
-# ---------- Saving and loading chats ----------
-def load_chats():
-    if PUBLIC_MODE:
-        return {}
-    if HISTORY_FILE.exists():
-        try:
-            return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
+
+@st.cache_resource
+def get_engine():
+    # Local PC: a file called app.db is created automatically.
+    # Online: set DATABASE_URL in Secrets to a hosted Postgres database.
+    url = str(get_setting("DATABASE_URL") or "sqlite:///app.db").strip()
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            url = "postgresql+psycopg2://" + url[len(prefix):]
+            break
+    engine = create_engine(url, pool_pre_ping=True)
+    with engine.begin() as conn:
+        for stmt in SCHEMA:
+            conn.execute(text(stmt))
+    return engine
 
 
-def save_chats():
-    if PUBLIC_MODE:
-        return  # chats stay only in this visitor's browser session
-    HISTORY_FILE.write_text(
-        json.dumps(st.session_state.chats, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+# ---------- Accounts ----------
+USERNAME_RE = re.compile(r"^[a-z0-9_]{3,30}$")
+
+
+def hash_pw(password, salt_hex):
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), HASH_ROUNDS
+    ).hex()
+
+
+def register(username, password):
+    username = username.strip().lower()
+    if not USERNAME_RE.match(username):
+        return False, "Username must be 3-30 characters: letters, numbers or underscore."
+    if len(password) < 8:
+        return False, "Password must be at least 8 characters."
+    salt = os.urandom(16).hex()
+    try:
+        with get_engine().begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (username, pw_hash, salt, created, failed, locked_until) "
+                    "VALUES (:u, :h, :s, :c, 0, 0)"
+                ),
+                {"u": username, "h": hash_pw(password, salt), "s": salt, "c": time.time()},
+            )
+    except IntegrityError:
+        return False, "That username is taken. Try another one."
+    return True, "Account created."
+
+
+def login(username, password):
+    username = username.strip().lower()
+    now = time.time()
+    with get_engine().begin() as conn:
+        row = conn.execute(
+            text("SELECT pw_hash, salt, failed, locked_until FROM users WHERE username = :u"),
+            {"u": username},
+        ).fetchone()
+        if row and row.locked_until > now:
+            mins = int((row.locked_until - now) // 60) + 1
+            return False, f"Too many wrong attempts. Try again in about {mins} minute(s)."
+        # Always do the same amount of work, so timing doesn't reveal which usernames exist
+        salt = row.salt if row else "00" * 16
+        expected = row.pw_hash if row else "0" * 64
+        good = hmac.compare_digest(hash_pw(password, salt), expected) and row is not None
+        if good:
+            conn.execute(
+                text("UPDATE users SET failed = 0, locked_until = 0 WHERE username = :u"),
+                {"u": username},
+            )
+            return True, "ok"
+        if row:
+            failed = row.failed + 1
+            locked = failed >= MAX_FAILED_LOGINS
+            conn.execute(
+                text("UPDATE users SET failed = :f, locked_until = :l WHERE username = :u"),
+                {"f": 0 if locked else failed, "l": now + LOCK_SECONDS if locked else 0, "u": username},
+            )
+    return False, "Wrong username or password."
+
+
+# ---------- Saving and loading chats (always filtered by the logged-in user) ----------
+def load_user_chats(user):
+    with get_engine().connect() as conn:
+        rows = conn.execute(
+            text("SELECT id, title, subject, created, messages FROM chats WHERE username = :u"),
+            {"u": user},
+        ).fetchall()
+    return {
+        r.id: {
+            "title": r.title,
+            "subject": r.subject,
+            "created": r.created,
+            "messages": json.loads(r.messages),
+        }
+        for r in rows
+    }
+
+
+def save_chat(cid):
+    user = st.session_state.user
+    if not user:  # guests are never saved
+        return
+    c = st.session_state.chats[cid]
+    with get_engine().begin() as conn:
+        conn.execute(
+            text("DELETE FROM chats WHERE id = :i AND username = :u"), {"i": cid, "u": user}
+        )
+        conn.execute(
+            text(
+                "INSERT INTO chats (id, username, title, subject, created, messages) "
+                "VALUES (:i, :u, :t, :s, :c, :m)"
+            ),
+            {
+                "i": cid,
+                "u": user,
+                "t": c["title"],
+                "s": c["subject"],
+                "c": c["created"],
+                "m": json.dumps(c["messages"], ensure_ascii=False),
+            },
+        )
+
+
+def delete_chat_db(cid):
+    user = st.session_state.user
+    if not user:
+        return
+    with get_engine().begin() as conn:
+        conn.execute(
+            text("DELETE FROM chats WHERE id = :i AND username = :u"), {"i": cid, "u": user}
+        )
 
 
 def new_chat(subj):
-    cid = uuid.uuid4().hex[:8]
+    cid = uuid.uuid4().hex
     st.session_state.chats[cid] = {
         "title": "New chat",
         "subject": subj,
@@ -186,7 +332,7 @@ def new_chat(subj):
         "messages": [],
     }
     st.session_state.current = cid
-    save_chats()
+    save_chat(cid)
 
 
 def chat_to_markdown(chat):
@@ -197,7 +343,7 @@ def chat_to_markdown(chat):
     return "\n".join(lines)
 
 
-# ---------- Study notes ----------
+# ---------- Study notes (stored per user) ----------
 def extract_text(uploaded):
     if uploaded.name.lower().endswith(".pdf"):
         from pypdf import PdfReader
@@ -207,23 +353,54 @@ def extract_text(uploaded):
     return uploaded.getvalue().decode("utf-8", errors="ignore")
 
 
-def list_notes():
-    return sorted(p.stem for p in NOTES_DIR.glob("*.txt"))
+def list_notes(user):
+    with get_engine().connect() as conn:
+        rows = conn.execute(
+            text("SELECT name FROM notes WHERE username = :u ORDER BY name"), {"u": user}
+        ).fetchall()
+    return [r.name for r in rows]
 
 
-def build_system(subj, selected_notes):
+def get_note(user, name):
+    with get_engine().connect() as conn:
+        row = conn.execute(
+            text("SELECT content FROM notes WHERE username = :u AND name = :n"),
+            {"u": user, "n": name},
+        ).fetchone()
+    return row.content if row else ""
+
+
+def save_note(user, name, content):
+    with get_engine().begin() as conn:
+        conn.execute(
+            text("DELETE FROM notes WHERE username = :u AND name = :n"), {"u": user, "n": name}
+        )
+        conn.execute(
+            text("INSERT INTO notes (username, name, content) VALUES (:u, :n, :c)"),
+            {"u": user, "n": name, "c": content},
+        )
+
+
+def delete_note(user, name):
+    with get_engine().begin() as conn:
+        conn.execute(
+            text("DELETE FROM notes WHERE username = :u AND name = :n"), {"u": user, "n": name}
+        )
+
+
+def build_system(subj, selected_notes, user):
     system = SUBJECTS.get(subj, {"prompt": BASE})["prompt"]
     texts, total = [], 0
-    for name in selected_notes:
-        f = NOTES_DIR / f"{name}.txt"
-        if not f.exists():
-            continue
-        room = MAX_NOTES_CHARS - total
-        if room <= 0:
-            break
-        t = f.read_text(encoding="utf-8", errors="ignore")[:room]
-        total += len(t)
-        texts.append(f"=== NOTES: {name} ===\n{t}")
+    if user:
+        for name in selected_notes:
+            room = MAX_NOTES_CHARS - total
+            if room <= 0:
+                break
+            t = get_note(user, name)[:room]
+            if not t:
+                continue
+            total += len(t)
+            texts.append(f"=== NOTES: {name} ===\n{t}")
     if texts:
         system += (
             "\n\nThe student has shared study material below. Prefer answering from it "
@@ -239,18 +416,96 @@ def stream_reply(gchat, parts):
             yield chunk.text
 
 
-# ---------- Button callbacks ----------
+# ---------- Session helpers and callbacks ----------
+def start_session(user):
+    st.session_state.user = user
+    st.session_state.guest = False
+    st.session_state.chats = load_user_chats(user)
+    st.session_state.current = None
+    st.rerun()
+
+
+def end_session():
+    st.session_state.user = None
+    st.session_state.guest = False
+    st.session_state.chats = {}
+    st.session_state.current = None
+    st.session_state.pop("active_notes", None)
+    st.session_state.pop("pending", None)
+    st.rerun()
+
+
 def pick_subject(s):
     st.session_state.new_subject = s
 
 
-def ask(text):
-    st.session_state.pending = text
+def ask(text_):
+    st.session_state.pending = text_
+
+
+# ---------- Login screen ----------
+def login_screen():
+    st.markdown(
+        '<div class="hero-title">🎓 Doubt Solver</div>'
+        '<div class="hero-sub">Log in to keep your chats and notes, or try it as a guest.</div>',
+        unsafe_allow_html=True,
+    )
+    if ON_CLOUD and not get_setting("DATABASE_URL"):
+        st.warning(
+            "No database is connected, so accounts and chats will be erased whenever this app "
+            "restarts. The app owner should add DATABASE_URL in Secrets."
+        )
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid:
+        tab_in, tab_up = st.tabs(["🔐 Log in", "✨ Sign up"])
+        with tab_in:
+            with st.form("login_form"):
+                u = st.text_input("Username", key="li_user")
+                p = st.text_input("Password", type="password", key="li_pass")
+                go = st.form_submit_button(
+                    "Log in", use_container_width=True, type="primary", key="li_btn"
+                )
+            if go:
+                ok, msg = login(u, p)
+                if ok:
+                    start_session(u.strip().lower())
+                else:
+                    st.error(msg)
+        with tab_up:
+            with st.form("signup_form"):
+                u2 = st.text_input("Choose a username", key="su_user")
+                p2 = st.text_input("Choose a password (8+ characters)", type="password", key="su_pass")
+                p3 = st.text_input("Repeat the password", type="password", key="su_pass2")
+                go2 = st.form_submit_button(
+                    "Create account", use_container_width=True, type="primary", key="su_btn"
+                )
+            if go2:
+                if p2 != p3:
+                    st.error("The two passwords do not match.")
+                else:
+                    ok, msg = register(u2, p2)
+                    if ok:
+                        start_session(u2.strip().lower())
+                    else:
+                        st.error(msg)
+            st.caption(
+                "There is no password reset, so remember your password. "
+                "Don't reuse a password from another website."
+            )
+        st.divider()
+        if st.button("Continue as guest", use_container_width=True, key="guest_btn"):
+            st.session_state.guest = True
+            st.rerun()
+        st.caption("Guest chats are not saved and notes are turned off.")
 
 
 # ---------- State ----------
+if "user" not in st.session_state:
+    st.session_state.user = None
+if "guest" not in st.session_state:
+    st.session_state.guest = False
 if "chats" not in st.session_state:
-    st.session_state.chats = load_chats()
+    st.session_state.chats = {}
     st.session_state.current = None
 if "up_key" not in st.session_state:
     st.session_state.up_key = 0
@@ -259,9 +514,24 @@ if "new_subject" not in st.session_state:
 if "flash" in st.session_state:
     st.toast(st.session_state.pop("flash"))
 
+if st.session_state.user is None and not st.session_state.guest:
+    login_screen()
+    st.stop()
+
+user = st.session_state.user
+
 # ---------- Sidebar ----------
 with st.sidebar:
     st.markdown("## 🎓 Doubt Solver")
+    if user:
+        st.caption(f"👤 Signed in as **{user}**")
+        if st.button("Log out", use_container_width=True, key="logout_btn"):
+            end_session()
+    else:
+        st.caption("👤 Guest mode: chats are not saved.")
+        if st.button("🔐 Log in / Sign up", use_container_width=True, key="to_login_btn"):
+            end_session()
+
     if st.button("➕ New chat", use_container_width=True, type="primary"):
         st.session_state.current = None
         st.rerun()
@@ -274,9 +544,10 @@ with st.sidebar:
     if image:
         st.caption("Remove the photo with the X after it has been answered.")
 
+    notes = list_notes(user) if user else []
     with st.expander("📚 My notes / syllabus"):
-        if PUBLIC_MODE:
-            st.caption("Notes are turned off in the public version.")
+        if not user:
+            st.caption("Log in to upload and use your notes.")
         else:
             files = st.file_uploader(
                 "Upload PDF or text notes",
@@ -288,11 +559,9 @@ with st.sidebar:
                 added = 0
                 for f in files:
                     try:
-                        text = extract_text(f).strip()
-                        if text:
-                            (NOTES_DIR / f"{Path(f.name).stem}.txt").write_text(
-                                text, encoding="utf-8"
-                            )
+                        content = extract_text(f).strip()
+                        if content:
+                            save_note(user, Path(f.name).stem, content)
                             added += 1
                         else:
                             st.warning(f"No readable text in {f.name} (scanned PDF?).")
@@ -303,22 +572,22 @@ with st.sidebar:
                 st.session_state.up_key += 1
                 st.rerun()
 
-            notes = list_notes()
+            st.session_state["active_notes"] = [
+                n for n in st.session_state.get("active_notes", []) if n in notes
+            ]
             st.multiselect("Use these notes for answers", notes, key="active_notes")
             if notes:
                 to_delete = st.selectbox("Delete a note", ["—"] + notes)
                 if to_delete != "—" and st.button("Delete selected note"):
-                    (NOTES_DIR / f"{to_delete}.txt").unlink(missing_ok=True)
+                    delete_note(user, to_delete)
                     st.session_state.flash = "🗑️ Note deleted"
                     st.rerun()
             else:
                 st.caption("No notes yet. Upload a PDF or text file above.")
-    selected_notes = [n for n in st.session_state.get("active_notes", []) if n in list_notes()]
+    selected_notes = [n for n in st.session_state.get("active_notes", []) if n in notes]
 
     st.divider()
     st.markdown("#### 🕘 History")
-    if PUBLIC_MODE:
-        st.caption("Chats are kept only while this page stays open.")
     query = st.text_input("Search", placeholder="🔍 Search chats", label_visibility="collapsed")
     if not st.session_state.chats:
         st.caption("No chats yet.")
@@ -349,9 +618,9 @@ with st.sidebar:
             st.rerun()
         if col2.button("🗑️", key=f"del_{cid}"):
             del st.session_state.chats[cid]
+            delete_chat_db(cid)
             if st.session_state.current == cid:
                 st.session_state.current = None
-            save_chats()
             st.session_state.flash = "🗑️ Chat deleted"
             st.rerun()
 
@@ -381,9 +650,9 @@ if not has_messages:
     st.markdown(f'<div class="section-label">Try asking · {subj}</div>', unsafe_allow_html=True)
     starters = SUBJECTS[subj]["starters"]
     cols = st.columns(len(starters))
-    for i, text in enumerate(starters):
+    for i, starter in enumerate(starters):
         cols[i].button(
-            text, key=f"starter_{i}", use_container_width=True, on_click=ask, args=(text,)
+            starter, key=f"starter_{i}", use_container_width=True, on_click=ask, args=(starter,)
         )
 else:
     st.markdown(f"### {chat['title']}")
@@ -392,7 +661,7 @@ else:
         new_title = st.text_input("Chat title", value=chat["title"], key=f"rename_{cid}")
         if st.button("Save title"):
             chat["title"] = new_title.strip() or chat["title"]
-            save_chats()
+            save_chat(cid)
             st.session_state.flash = "✅ Title saved"
             st.rerun()
         safe = "".join(ch for ch in chat["title"] if ch.isalnum() or ch in " -_").strip()
@@ -409,13 +678,13 @@ else:
 
     if chat["messages"][-1]["role"] == "assistant":
         chip_cols = st.columns(len(FOLLOWUPS))
-        for i, (label, text) in enumerate(FOLLOWUPS.items()):
+        for i, (label, followup) in enumerate(FOLLOWUPS.items()):
             chip_cols[i].button(
                 label,
                 key=f"chip_{i}_{len(chat['messages'])}",
                 use_container_width=True,
                 on_click=ask,
-                args=(text,),
+                args=(followup,),
             )
 
 if selected_notes:
@@ -443,7 +712,7 @@ if prompt:
         )
         for m in chat["messages"]
     ]
-    system = build_system(chat["subject"], selected_notes)
+    system = build_system(chat["subject"], selected_notes, user)
 
     with st.chat_message("user", avatar=AVATARS["user"]):
         st.markdown(prompt)
@@ -471,10 +740,10 @@ if prompt:
         saved_prompt = prompt + ("\n\n*(photo attached)*" if image else "")
         chat["messages"].append({"role": "user", "content": saved_prompt})
         chat["messages"].append({"role": "assistant", "content": reply})
-        save_chats()
+        save_chat(cid)
         st.rerun()
     elif first_message:
         # nothing was answered, so don't keep an empty chat around
         st.session_state.chats.pop(cid, None)
+        delete_chat_db(cid)
         st.session_state.current = None
-        save_chats()
