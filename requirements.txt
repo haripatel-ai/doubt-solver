@@ -2,3 +2,5 @@ streamlit
 google-genai
 pypdf
 scikit-learn
+sqlalchemy
+psycopg2-binary
